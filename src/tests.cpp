@@ -40,9 +40,11 @@ static void Settings(ITMPlugin* p){
     auto registeredAgy=p->GetItem(6);
     for(int test=0;test<4;++test){
         std::thread driver([&]{HWND dialog=nullptr;for(int i=0;i<200 && !dialog;++i){dialog=OwnWindow(L"Codex Quota 设置");Sleep(25);}if(!dialog)ExitProcess(20);ShowWindow(dialog,SW_HIDE);
-            RECT area{};GetClientRect(dialog,&area);for(int id:{100,101,102,104,105,106,107,108,109,110,111,112,113,IDOK,IDCANCEL}){auto child=GetDlgItem(dialog,id);RECT r{};GetWindowRect(child,&r);MapWindowPoints(nullptr,dialog,reinterpret_cast<POINT*>(&r),2);assert(child && r.right<=area.right && r.bottom<=area.bottom);}
+            RECT area{};GetClientRect(dialog,&area);for(int id:{100,101,102,104,105,106,107,108,109,110,111,112,113,114,115,116,IDOK,IDCANCEL}){auto child=GetDlgItem(dialog,id);RECT r{};GetWindowRect(child,&r);MapWindowPoints(nullptr,dialog,reinterpret_cast<POINT*>(&r),2);assert(child && r.right<=area.right && r.bottom<=area.bottom);}
             assert(SendDlgItemMessageW(dialog,109,CB_GETCURSEL,0,0)==0);
+            assert(SendDlgItemMessageW(dialog,114,CB_GETCURSEL,0,0)==0);
             assert(!IsWindowEnabled(GetDlgItem(dialog,110)) && !IsWindowEnabled(GetDlgItem(dialog,111)));
+            assert(!IsWindowEnabled(GetDlgItem(dialog,115)) && !IsWindowEnabled(GetDlgItem(dialog,116)));
             bool mins=test%2;SendDlgItemMessageW(dialog,104,CB_SETCURSEL,mins?1:0,0);SendDlgItemMessageW(dialog,101,CB_SETCURSEL,mins?1:0,0);
             if(test==0)assert((IsDlgButtonChecked(dialog,105)==BST_CHECKED)==(registeredAgy!=nullptr));
             CheckDlgButton(dialog,105,mins?BST_CHECKED:BST_UNCHECKED);
@@ -286,14 +288,15 @@ int wmain(int argc,wchar_t** argv){
     if(argc==2)assert(registeredCount==ItemsPerView);
     CheckRegisteredItems(p,registeredCount);
     assert(std::wstring(p->GetInfo(ITMPlugin::TMI_VERSION))==L"1.8.0");
-    assert(p->GetCommandCount()==3);
+    assert(p->GetCommandCount()==4);
     assert(std::wstring(p->GetCommandName(0))==L"立即刷新额度");
     assert(std::wstring(p->GetCommandName(1))==L"打开诊断日志");
-    assert(std::wstring(p->GetCommandName(2))==L"切换 agy 账号...");
+    assert(std::wstring(p->GetCommandName(2))==L"切换 Codex 账号...");
+    assert(std::wstring(p->GetCommandName(3))==L"切换 agy 账号...");
     if(argc>2 && std::wstring(argv[2])==L"--settings")Settings(p);
     else if(argc>2 && (std::wstring(argv[2])==L"--live" || std::wstring(argv[2])==L"--live-switch")){
         bool ready=false;for(int i=0;i<200;++i){p->DataRequired();if(std::wstring(p->GetItem(0)->GetItemValueText())!=L"..." && std::wstring(p->GetItem(1)->GetItemValueText())!=L"..."){ready=true;break;}Sleep(250);}assert(ready);
-        std::wstring tooltip=p->GetTooltipInfo();assert(tooltip.find(L"codex 5h: ")==0);assert(tooltip.find(L"\ncodex week: ")!=std::wstring::npos);assert(tooltip.find(L"account/")==std::wstring::npos);
+        std::wstring tooltip=p->GetTooltipInfo();assert(tooltip.find(L"codex 5h: ")==0 || tooltip.find(L"▶ codex [")!=std::wstring::npos || tooltip.find(L"codex [")==0);assert(tooltip.find(L"week: ")!=std::wstring::npos || tooltip.find(L"month: ")!=std::wstring::npos);assert(tooltip.find(L"account/")==std::wstring::npos);
         for(int n=0;n<6;++n)Print(std::wstring(p->GetItem(n)->GetItemName())+L" = "+p->GetItem(n)->GetItemValueText());
         assert(std::wstring(p->GetItem(0)->GetItemValueText())!=L"ERR");for(int n=0;n<2;++n)assert(std::wstring(p->GetItem(n)->GetItemValueText()).find(L'.')==std::wstring::npos);Print(p->GetTooltipInfo());
         if(std::wstring(argv[2])==L"--live-switch"){

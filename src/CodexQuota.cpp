@@ -28,6 +28,7 @@ static bool Cancelled(HANDLE cancel){return WaitForSingleObject(cancel,0)==WAIT_
 #include "AgyUsage.h"
 #include "CliProxy.h"
 #include "AgyProfiles.h"
+#include "OpenCodexQuota.h"
 #include "PollInterval.h"
 static fs::path UserConfig(){ return fs::path(Env(L"APPDATA"))/L"TrafficMonitor/CodexQuota.ini"; }
 static fs::path ActiveConfig(){ std::error_code ec;auto p=UserConfig();return fs::is_regular_file(p,ec)?p:ModuleDir()/L"CodexQuota.ini"; }
@@ -53,8 +54,39 @@ struct Options {
     unsigned seconds=Refresh(),agySeconds=AgyRefresh();
     std::wstring path=ConfigPath(),agyProfile=ActiveAgyProfileId();
     std::vector<agy::Profile> profiles=agy::ListProfiles();
+    bool useOpenCodex=ocx::UseOpenCodex(ActiveConfig());
+    std::wstring ocxUrl=ocx::LoadOpenCodexUrl(ActiveConfig());
+    std::wstring ocxAccount=ocx::LoadSelectedAccountId(ActiveConfig());
+    std::vector<ocx::AccountQuota> ocxAccounts;
     bool saved=false,showUsed=ShowUsed(),agyEnabled=AgyEnabled(),agyJitter=AgyJitter(),profileDeleted=false;
 };
+static void UpdateCodexSourceControls(HWND dialog,bool useOcx){
+    EnableWindow(GetDlgItem(dialog,102),!useOcx);
+    EnableWindow(GetDlgItem(dialog,115),useOcx);
+    EnableWindow(GetDlgItem(dialog,116),useOcx);
+}
+static void PopulateOcxAccountCombo(HWND dialog,const Options& o){
+    HWND combo=GetDlgItem(dialog,116);
+    SendMessageW(combo,CB_RESETCONTENT,0,0);
+    SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"自动选择（优先付费/5h周额度）"));
+    int selected=0;
+    for(size_t i=0;i<o.ocxAccounts.size();++i){
+        SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(o.ocxAccounts[i].label.c_str()));
+        if(!o.ocxAccount.empty() && o.ocxAccounts[i].id==o.ocxAccount)selected=static_cast<int>(i+1);
+    }
+    if(selected==0 && !o.ocxAccount.empty()){
+        SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(o.ocxAccount.c_str()));
+        selected=static_cast<int>(o.ocxAccounts.size()+1);
+    }
+    SendMessageW(combo,CB_SETCURSEL,selected,0);
+}
+static std::wstring SelectedOcxAccountId(HWND dialog,const Options& o){
+    const LRESULT sel=SendDlgItemMessageW(dialog,116,CB_GETCURSEL,0,0);
+    if(sel<=0)return {};
+    const size_t idx=static_cast<size_t>(sel-1);
+    if(idx<o.ocxAccounts.size())return o.ocxAccounts[idx].id;
+    return o.ocxAccount;
+}
 static void PopulateProfileCombo(HWND dialog,Options& o,const std::wstring& selectId){
     o.profiles=agy::ListProfiles();
     HWND combo=GetDlgItem(dialog,109);
@@ -92,7 +124,7 @@ static INT_PTR CALLBACK OptionsProc(HWND dialog,UINT message,WPARAM wp,LPARAM lp
     if(message==WM_INITDIALOG){
         o=reinterpret_cast<Options*>(lp);SetWindowLongPtrW(dialog,DWLP_USER,lp);
         int dpi=static_cast<int>(GetDpiForWindow(dialog));
-        SetWindowPos(dialog,nullptr,0,0,MulDiv(490,dpi,96),MulDiv(565,dpi,96),SWP_NOMOVE|SWP_NOZORDER);
+        SetWindowPos(dialog,nullptr,0,0,MulDiv(490,dpi,96),MulDiv(655,dpi,96),SWP_NOMOVE|SWP_NOZORDER);
         auto add=[&](const wchar_t* cls,const wchar_t* text,DWORD style,int x,int y,int w,int h,int id){
             auto c=CreateWindowExW(0,cls,text,WS_CHILD|WS_VISIBLE|style,MulDiv(x,dpi,96),MulDiv(y,dpi,96),MulDiv(w,dpi,96),MulDiv(h,dpi,96),dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),moduleHandle,nullptr);
             SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),TRUE);return c;
@@ -108,34 +140,49 @@ static INT_PTR CALLBACK OptionsProc(HWND dialog,UINT message,WPARAM wp,LPARAM lp
             SendMessageW(unit,CB_SETCURSEL,mins?1:0,0);
         };
         addInterval(L"Codex 查询间隔（5 秒至 30 分钟）",o->seconds,14,100,101);
-        add(L"STATIC",L"Codex 程序路径（留空自动检测）",0,16,84,430,24,0);
-        add(L"EDIT",o->path.c_str(),WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,112,440,27,102);
-        add(L"STATIC",L"显示内容",0,16,154,110,24,0);
-        auto mode=add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,136,151,260,100,104);
+        add(L"STATIC",L"Codex 来源",0,16,82,110,24,0);
+        auto src=add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,136,79,260,100,114);
+        SendMessageW(src,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"原生 codex CLI"));
+        SendMessageW(src,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"OpenCodex (本地 API)"));
+        SendMessageW(src,CB_SETCURSEL,o->useOpenCodex?1:0,0);
+        add(L"STATIC",L"Codex 程序路径（原生 CLI 模式，留空自动检测）",0,16,114,440,22,0);
+        add(L"EDIT",o->path.c_str(),WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,138,440,27,102);
+        add(L"STATIC",L"OpenCodex 地址（自动读取 ~/.opencodex/admin-api-token）",0,16,172,440,22,0);
+        add(L"EDIT",o->ocxUrl.c_str(),WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,196,440,27,115);
+        add(L"STATIC",L"OpenCodex 账号",0,16,232,115,24,0);
+        add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,136,229,320,180,116);
+        PopulateOcxAccountCombo(dialog,*o);
+        UpdateCodexSourceControls(dialog,o->useOpenCodex);
+        add(L"STATIC",L"显示内容",0,16,270,110,24,0);
+        auto mode=add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,136,267,260,100,104);
         SendMessageW(mode,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"剩余量"));
         SendMessageW(mode,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"使用量"));
         SendMessageW(mode,CB_SETCURSEL,o->showUsed?1:0,0);
-        add(L"BUTTON",L"启用 agy CLI 额度查询",WS_TABSTOP|BS_AUTOCHECKBOX,16,194,440,25,105);
+        add(L"BUTTON",L"启用 agy CLI 额度查询",WS_TABSTOP|BS_AUTOCHECKBOX,16,306,440,25,105);
         CheckDlgButton(dialog,105,o->agyEnabled?BST_CHECKED:BST_UNCHECKED);
-        addInterval(L"agy 查询间隔（5 秒至 30 分钟）",o->agySeconds,224,106,107);
-        add(L"BUTTON",L"agy 查询间隔随机波动（±10%）",WS_TABSTOP|BS_AUTOCHECKBOX,16,286,440,24,108);
+        addInterval(L"agy 查询间隔（5 秒至 30 分钟）",o->agySeconds,336,106,107);
+        add(L"BUTTON",L"agy 查询间隔随机波动（±10%）",WS_TABSTOP|BS_AUTOCHECKBOX,16,396,440,24,108);
         CheckDlgButton(dialog,108,o->agyJitter?BST_CHECKED:BST_UNCHECKED);
-        add(L"STATIC",L"agy 账号（独立账号由官方 agy CLI 隔离保存，不影响默认登录）",0,16,318,445,22,0);
-        add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,16,342,250,180,109);
-        add(L"BUTTON",L"重新登录",WS_TABSTOP,274,342,96,27,110);
-        add(L"BUTTON",L"删除",WS_TABSTOP,378,342,78,27,111);
-        auto nameEdit=add(L"EDIT",L"",WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,378,322,27,112);
+        add(L"STATIC",L"agy 账号（独立账号由官方 agy CLI 隔离保存，不影响默认登录）",0,16,426,445,22,0);
+        add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,16,450,250,180,109);
+        add(L"BUTTON",L"重新登录",WS_TABSTOP,274,450,96,27,110);
+        add(L"BUTTON",L"删除",WS_TABSTOP,378,450,78,27,111);
+        auto nameEdit=add(L"EDIT",L"",WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,486,322,27,112);
         SendMessageW(nameEdit,0x1501/*EM_SETCUEBANNER*/,TRUE,reinterpret_cast<LPARAM>(L"输入新账号名称（如：工作号）"));
-        add(L"BUTTON",L"添加并登录",WS_TABSTOP,346,378,110,27,113);
+        add(L"BUTTON",L"添加并登录",WS_TABSTOP,346,486,110,27,113);
         PopulateProfileCombo(dialog,*o,o->agyProfile);
-        add(L"STATIC",L"保存后查询与账号切换立即生效；重启 TrafficMonitor 后更新显示列表。",0,16,416,445,22,0);
-        add(L"STATIC",L"独立账号将在默认浏览器中打开官方登录，完成后点「立即刷新额度」。",0,16,438,445,22,0);
-        add(L"BUTTON",L"保存",WS_TABSTOP|BS_DEFPUSHBUTTON,256,472,90,30,IDOK);
-        add(L"BUTTON",L"取消",WS_TABSTOP,360,472,90,30,IDCANCEL);
+        add(L"STATIC",L"保存后查询与账号切换立即生效；重启 TrafficMonitor 后更新显示列表。",0,16,522,445,22,0);
+        add(L"STATIC",L"独立账号将在默认浏览器中打开官方登录，完成后点「立即刷新额度」。",0,16,544,445,22,0);
+        add(L"BUTTON",L"保存",WS_TABSTOP|BS_DEFPUSHBUTTON,256,574,90,30,IDOK);
+        add(L"BUTTON",L"取消",WS_TABSTOP,360,574,90,30,IDCANCEL);
         SetFocus(GetDlgItem(dialog,100));return FALSE;
     }
     if(message==WM_COMMAND && o){
         const WORD id=LOWORD(wp),notify=HIWORD(wp);
+        if(id==114 && notify==CBN_SELCHANGE){
+            UpdateCodexSourceControls(dialog,SendDlgItemMessageW(dialog,114,CB_GETCURSEL,0,0)==1);
+            return TRUE;
+        }
         if(id==109 && notify==CBN_SELCHANGE){
             const bool custom=!SelectedProfileId(dialog,*o).empty();
             EnableWindow(GetDlgItem(dialog,110),custom);
@@ -190,8 +237,18 @@ static INT_PTR CALLBACK OptionsProc(HWND dialog,UINT message,WPARAM wp,LPARAM lp
             unsigned seconds,agySeconds;
             if(!ReadInterval(dialog,100,101,L"Codex 请输入 5–1800 秒，或 1–30 分钟。",seconds) ||
                !ReadInterval(dialog,106,107,L"agy 请输入 5–1800 秒，或 1–30 分钟。",agySeconds))return TRUE;
+            const bool useOcx=SendDlgItemMessageW(dialog,114,CB_GETCURSEL,0,0)==1;
             wchar_t path[32768]{};GetDlgItemTextW(dialog,102,path,32768);
-            if(*path){std::error_code ec;fs::path p(path);if(!p.is_absolute() || p.extension()!=L".exe" || !fs::is_regular_file(p,ec)){MessageBoxW(dialog,L"请输入实际 codex.exe 的绝对路径，或留空。",L"程序路径",MB_OK|MB_ICONWARNING);return TRUE;}}
+            if(!useOcx && *path){std::error_code ec;fs::path p(path);if(!p.is_absolute() || p.extension()!=L".exe" || !fs::is_regular_file(p,ec)){MessageBoxW(dialog,L"请输入实际 codex.exe 的绝对路径，或留空。",L"程序路径",MB_OK|MB_ICONWARNING);return TRUE;}}
+            wchar_t ocxUrlBuf[1024]{};GetDlgItemTextW(dialog,115,ocxUrlBuf,1024);
+            std::wstring ocxUrl=ocx::detail::Trim(ocxUrlBuf);
+            if(ocxUrl.empty())ocxUrl=L"http://127.0.0.1:10100";
+            if(useOcx && !ocx::ParseBaseUrl(ocxUrl)){
+                MessageBoxW(dialog,L"请输入有效的 OpenCodex 地址，例如 http://127.0.0.1:10100。",L"OpenCodex 地址",MB_OK|MB_ICONWARNING);
+                SetFocus(GetDlgItem(dialog,115));
+                return TRUE;
+            }
+            const auto ocxAccount=SelectedOcxAccountId(dialog,*o);
             bool showUsed=SendDlgItemMessageW(dialog,104,CB_GETCURSEL,0,0)==1;
             bool agyEnabled=IsDlgButtonChecked(dialog,105)==BST_CHECKED;
             const bool jitter=IsDlgButtonChecked(dialog,108)==BST_CHECKED;
@@ -205,11 +262,14 @@ static INT_PTR CALLBACK OptionsProc(HWND dialog,UINT message,WPARAM wp,LPARAM lp
                !WritePrivateProfileStringW(L"CodexQuota",L"AgyJitter",jitter?L"1":L"0",config.c_str()) ||
                !WritePrivateProfileStringW(L"CodexQuota",L"ShowUsed",showUsed?L"1":L"0",config.c_str()) ||
                !WritePrivateProfileStringW(L"CodexQuota",L"AgyEnabled",agyEnabled?L"1":L"0",config.c_str()) ||
+               !ocx::SaveUseOpenCodex(config,useOcx) ||
+               !ocx::SaveOpenCodexUrl(config,ocxUrl) ||
+               !ocx::SaveSelectedAccountId(config,ocxAccount) ||
                !agy::SaveActiveProfileId(config,selectedProfile)){
                 MessageBoxW(dialog,L"配置保存失败，请检查配置目录权限。",L"Codex Quota",MB_OK|MB_ICONERROR);return TRUE;
             }
             o->seconds=seconds;o->agySeconds=agySeconds;o->agyJitter=jitter;o->showUsed=showUsed;o->agyEnabled=agyEnabled;
-            o->agyProfile=selectedProfile;
+            o->agyProfile=selectedProfile;o->useOpenCodex=useOcx;o->ocxUrl=ocxUrl;o->ocxAccount=ocxAccount;
             o->saved=true;EndDialog(dialog,IDOK);return TRUE;
         }
         if(id==IDCANCEL){EndDialog(dialog,IDCANCEL);return TRUE;}
@@ -467,6 +527,10 @@ class Plugin:public ITMPlugin {
     bool agyJitter=AgyJitter();
     std::mt19937 random{GetTickCount()^GetCurrentProcessId()};
     bool showUsed=ShowUsed(),agyEnabled=AgyEnabled();
+    bool useOpenCodex=ocx::UseOpenCodex(ActiveConfig());
+    std::wstring ocxUrl=ocx::LoadOpenCodexUrl(ActiveConfig());
+    std::wstring ocxAccount=ocx::LoadSelectedAccountId(ActiveConfig());
+    std::vector<ocx::AccountQuota> ocxAccounts;
     std::wstring agyProfile=ActiveAgyProfileId();
     std::wstring agyProfileName=ProfileDisplayName(agyProfile);
     // TrafficMonitor caches the item pointers once per plugin load.
@@ -519,11 +583,37 @@ class Plugin:public ITMPlugin {
             else {
                 auto seconds=Refresh();
                 bool used=ShowUsed();
+                bool useOcx=false;
+                std::wstring url,selectedId;
                 {
                     std::lock_guard<std::mutex> g(lock);
+                    useOcx=useOpenCodex;
+                    url=ocxUrl;
+                    selectedId=ocxAccount;
                     if(!Cancelled(cancel)){poll.interval=seconds;showUsed=used;}
                 }
-                result=CodexQuery().Run(cancel);
+                if(useOcx){
+                    auto ocxRes=ocx::FetchAccounts(url,true,cancel);
+                    if(!Cancelled(cancel)){
+                        const wchar_t* statusCode=ocxRes.message==L"AUTH"?L"AUTH":ocxRes.message==L"TIME"?L"TIME":
+                            ocxRes.message==L"URL"?L"URL":ocxRes.message==L"DATA"?L"DATA":
+                            ocxRes.message==L"ERR"?L"ERR":L"OCX";
+                        Diagnostic("ocx_usage",{{"status",ocxRes.state==QueryState::Ready?"ready":Utf8(statusCode)},
+                            {"account_count",ocxRes.accounts.size()},{"elapsed_ms",GetTickCount64()-started}});
+                        if(ocxRes.state==QueryState::Ready){
+                            std::lock_guard<std::mutex> g(lock);
+                            if(!Cancelled(cancel))ocxAccounts=ocxRes.accounts;
+                            if(auto* selected=ocx::SelectAccount(ocxRes.accounts,selectedId))
+                                result={selected->quota,QueryState::Ready};
+                            else
+                                result={{},QueryState::Unavailable,L"N/A"};
+                        }else{
+                            result={{},ocxRes.state,statusCode};
+                        }
+                    }
+                }else{
+                    result=CodexQuery().Run(cancel);
+                }
             }
         }catch(...){
             Diagnostic(isAgy?"agy_query_failed":"query_failed",
@@ -552,7 +642,8 @@ class Plugin:public ITMPlugin {
         switch(poll.result.state){
         case QueryState::Pending:return L"...";
         case QueryState::Unavailable:return &poll==&agyPoll && *poll.result.message?poll.result.message:L"N/A";
-        case QueryState::Error:return poll.cancel.h || !poll.next?L"...":L"ERR";
+        case QueryState::Error:return poll.cancel.h || !poll.next?L"...":
+            (&poll==&codexPoll && useOpenCodex && *poll.result.message?poll.result.message:L"ERR");
         case QueryState::Ready:break;
         }
         if(!Fresh(poll))return L"STALE";
@@ -594,7 +685,22 @@ public:
                 AppendQuotaTooltip(text,label,i,ValueLocked(poll,window,i,false,now),window,now,Fresh(poll));
             }
         };
-        append(codexPoll,codexPoll.result.quota,L"codex ");
+        if(useOpenCodex && Fresh(codexPoll) && !ocxAccounts.empty()){
+            const auto* active=ocx::SelectAccount(ocxAccounts,ocxAccount);
+            for(const auto& acc:ocxAccounts){
+                const std::wstring prefix=(active && active->id==acc.id?L"▶ codex [":L"codex [")+acc.label+L"] ";
+                if(acc.quota.windows[0].available || !acc.secondaryIsMonthly){
+                    append(codexPoll,acc.quota,prefix.c_str());
+                }else{
+                    const auto& m=acc.quota.windows[1];
+                    if(!text.empty())text+=L'\n';
+                    text+=prefix+L"month: "+ValueLocked(codexPoll,m,1,false,now);
+                    if(m.available && m.reset>now)text+=L" (resets in "+Countdown(m.reset,now,true)+L")";
+                }
+            }
+        }else{
+            append(codexPoll,codexPoll.result.quota,L"codex ");
+        }
         if(agyEnabled){
             if(!agyProfile.empty() && !agyProfileName.empty()){
                 if(!text.empty())text+=L'\n';
@@ -619,6 +725,69 @@ public:
         frame.alert=QuotaAlert(w,fresh);
         frame.normalText=hasColor?textColor:dark?RGB(240,240,240):RGB(20,20,20);
         return frame;
+    }
+    UINT PopupMenuChoice(HWND parent,HMENU menu){
+        HWND host=parent;
+        HWND temp=nullptr;
+        if(!host || !IsWindow(host)){
+            temp=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,0,0,0,0,nullptr,nullptr,moduleHandle,nullptr);
+            host=temp;
+        }
+        POINT pt{};GetCursorPos(&pt);
+        if(host)SetForegroundWindow(host);
+        const UINT chosen=host?static_cast<UINT>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,host,nullptr)):0;
+        if(host)PostMessageW(host,WM_NULL,0,0);
+        if(temp)DestroyWindow(temp);
+        return chosen;
+    }
+    void SwitchOcxAccount(const std::wstring& accountId){
+        auto config=UserConfig();std::error_code ec;fs::create_directories(config.parent_path(),ec);
+        if(!ec)ocx::SaveSelectedAccountId(config,accountId);
+        {
+            std::lock_guard<std::mutex> g(lock);
+            ocxAccount=accountId;
+            if(useOpenCodex){
+                if(auto* selected=ocx::SelectAccount(ocxAccounts,ocxAccount)){
+                    codexPoll.result={selected->quota,QueryState::Ready};
+                }
+                codexPoll.next=0;
+            }
+        }
+        DataRequired();
+    }
+    void ShowCodexAccountMenu(HWND parent){
+        bool useOcx=false;
+        std::wstring current;
+        std::vector<ocx::AccountQuota> accounts;
+        {
+            std::lock_guard<std::mutex> g(lock);
+            useOcx=useOpenCodex;
+            current=ocxAccount;
+            accounts=ocxAccounts;
+        }
+        HMENU menu=CreatePopupMenu();
+        if(!menu)return;
+        if(!useOcx){
+            AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"请先在插件选项中将 Codex 来源切换为 OpenCodex");
+            PopupMenuChoice(parent,menu);
+            DestroyMenu(menu);
+            return;
+        }
+        AppendMenuW(menu,MF_STRING|(current.empty()?MF_CHECKED:MF_UNCHECKED),1,L"自动选择（优先付费/5h周额度）");
+        if(!accounts.empty()){
+            AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+            for(size_t i=0;i<accounts.size();++i){
+                const UINT flags=MF_STRING|(accounts[i].id==current?MF_CHECKED:MF_UNCHECKED);
+                AppendMenuW(menu,flags,static_cast<UINT_PTR>(i+2),accounts[i].label.c_str());
+            }
+        }
+        const UINT chosen=PopupMenuChoice(parent,menu);
+        DestroyMenu(menu);
+        if(chosen==1){
+            SwitchOcxAccount(L"");
+        }else if(chosen>=2 && static_cast<size_t>(chosen-2)<accounts.size()){
+            SwitchOcxAccount(accounts[static_cast<size_t>(chosen-2)].id);
+        }
     }
     void SwitchAgyProfile(const std::wstring& profileId,const std::wstring& profileName){
         auto config=UserConfig();std::error_code ec;fs::create_directories(config.parent_path(),ec);
@@ -650,17 +819,7 @@ public:
                 AppendMenuW(menu,flags,static_cast<UINT_PTR>(i+2),profiles[i].name.c_str());
             }
         }
-        HWND host=parent;
-        HWND temp=nullptr;
-        if(!host || !IsWindow(host)){
-            temp=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,0,0,0,0,nullptr,nullptr,moduleHandle,nullptr);
-            host=temp;
-        }
-        POINT pt{};GetCursorPos(&pt);
-        if(host)SetForegroundWindow(host);
-        const UINT chosen=host?static_cast<UINT>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,host,nullptr)):0;
-        if(host)PostMessageW(host,WM_NULL,0,0);
-        if(temp)DestroyWindow(temp);
+        const UINT chosen=PopupMenuChoice(parent,menu);
         DestroyMenu(menu);
         if(chosen==1){
             SwitchAgyProfile(L"",L"");
@@ -669,8 +828,16 @@ public:
             SwitchAgyProfile(selected.id,selected.name);
         }
     }
-    int GetCommandCount()override{return 3;}
-    const wchar_t* GetCommandName(int n)override{return n==0?L"立即刷新额度":n==1?L"打开诊断日志":n==2?L"切换 agy 账号...":nullptr;}
+    int GetCommandCount()override{return 4;}
+    const wchar_t* GetCommandName(int n)override{
+        switch(n){
+        case 0:return L"立即刷新额度";
+        case 1:return L"打开诊断日志";
+        case 2:return L"切换 Codex 账号...";
+        case 3:return L"切换 agy 账号...";
+        default:return nullptr;
+        }
+    }
     void OnPluginCommand(int n,void* parent,void*)override{
         if(n==0){
             {
@@ -680,10 +847,15 @@ public:
             }
             DataRequired();
         }else if(n==1){Diagnostic("log_opened");auto path=DiagnosticPath();if(!path.empty())ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);}
-        else if(n==2){ShowProfileMenu(static_cast<HWND>(parent));}
+        else if(n==2){ShowCodexAccountMenu(static_cast<HWND>(parent));}
+        else if(n==3){ShowProfileMenu(static_cast<HWND>(parent));}
     }
     OptionReturn ShowOptionsDialog(void* parent)override{
         Options options;
+        {
+            std::lock_guard<std::mutex> g(lock);
+            options.ocxAccounts=ocxAccounts;
+        }
         alignas(DWORD) unsigned char memory[512]{};auto dialog=reinterpret_cast<DLGTEMPLATE*>(memory);
         dialog->style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER;dialog->cx=260;dialog->cy=170;
         auto tail=reinterpret_cast<WORD*>(memory+sizeof(DLGTEMPLATE));*tail++=0;*tail++=0;const wchar_t title[]=L"Codex Quota 设置";memcpy(tail,title,sizeof(title));
@@ -702,8 +874,11 @@ public:
         }
         std::lock_guard<std::mutex> g(lock);
         const bool profileChanged=!agy::EqualProxyName(agyProfile,options.agyProfile);
+        const bool codexSourceChanged=useOpenCodex!=options.useOpenCodex || ocxUrl!=options.ocxUrl || ocxAccount!=options.ocxAccount;
         const bool agyTimingChanged=agyPoll.interval!=options.agySeconds || agyJitter!=options.agyJitter;
         codexPoll.interval=options.seconds;showUsed=options.showUsed;
+        useOpenCodex=options.useOpenCodex;ocxUrl=options.ocxUrl;ocxAccount=options.ocxAccount;
+        if(!useOpenCodex)ocxAccounts.clear();
         agyPoll.interval=options.agySeconds;agyJitter=options.agyJitter;
         agyProfile=options.agyProfile;
         agyProfileName=ProfileDisplayName(agyProfile);
@@ -711,6 +886,7 @@ public:
         else if(agyTimingChanged && agyPoll.fetched && agyPoll.next && !agyPoll.cancel.h)ScheduleNext(agyPoll);
         agyEnabled=options.agyEnabled;
         codexPoll.next=0;
+        if(codexSourceChanged)codexPoll.result={};
         if(codexPoll.cancel.h)SetEvent(codexPoll.cancel.h);
         if(!agyEnabled || profileChanged){
             agyPoll.result={};

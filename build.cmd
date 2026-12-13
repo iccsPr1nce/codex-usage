@@ -35,6 +35,10 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W3 ..\..\src\profile_tests.cpp /Fe:P
 if not "%errorlevel%"=="0" (popd & exit /b 1)
 .\ProfileTests.exe
 if not "%errorlevel%"=="0" (popd & exit /b 1)
+cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W3 ..\..\src\opencodex_tests.cpp /Fe:OpenCodexTests.exe /link ws2_32.lib
+if not "%errorlevel%"=="0" (popd & exit /b 1)
+.\OpenCodexTests.exe
+if not "%errorlevel%"=="0" (popd & exit /b 1)
 cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 ..\..\src\tests.cpp /Fe:QuotaTests.exe /link user32.lib gdi32.lib shell32.lib
 if not "%errorlevel%"=="0" (popd & exit /b 1)
 .\QuotaTests.exe .\CodexQuota.dll
