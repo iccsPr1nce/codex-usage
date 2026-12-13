@@ -31,6 +31,10 @@ if not exist "bin\%1" mkdir "bin\%1"
 pushd "bin\%1"
 cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W3 /LD ..\..\src\CodexQuota.cpp /Fe:CodexQuota.dll /link /DEF:..\..\src\CodexQuota.def user32.lib gdi32.lib shell32.lib
 if not "%errorlevel%"=="0" (popd & exit /b 1)
+cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W3 ..\..\src\profile_tests.cpp /Fe:ProfileTests.exe
+if not "%errorlevel%"=="0" (popd & exit /b 1)
+.\ProfileTests.exe
+if not "%errorlevel%"=="0" (popd & exit /b 1)
 cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 ..\..\src\tests.cpp /Fe:QuotaTests.exe /link user32.lib gdi32.lib shell32.lib
 if not "%errorlevel%"=="0" (popd & exit /b 1)
 .\QuotaTests.exe .\CodexQuota.dll

@@ -12,6 +12,8 @@
 #include "Diagnostics.h"
 #include <memory>
 #include <shellapi.h>
+#include <tuple>
+#include <cwchar>
 namespace fs=std::filesystem;
 static HMODULE moduleHandle;
 struct Handle {
@@ -25,6 +27,7 @@ static fs::path ModuleDir(){ wchar_t b[32768]{};GetModuleFileNameW(moduleHandle,
 static bool Cancelled(HANDLE cancel){return WaitForSingleObject(cancel,0)==WAIT_OBJECT_0;}
 #include "AgyUsage.h"
 #include "CliProxy.h"
+#include "AgyProfiles.h"
 #include "PollInterval.h"
 static fs::path UserConfig(){ return fs::path(Env(L"APPDATA"))/L"TrafficMonitor/CodexQuota.ini"; }
 static fs::path ActiveConfig(){ std::error_code ec;auto p=UserConfig();return fs::is_regular_file(p,ec)?p:ModuleDir()/L"CodexQuota.ini"; }
@@ -37,11 +40,40 @@ static std::wstring ConfigPath(){ wchar_t p[32768]{};GetPrivateProfileStringW(L"
 static bool ShowUsed(){return GetPrivateProfileIntW(L"CodexQuota",L"ShowUsed",0,ActiveConfig().c_str())!=0;}
 static bool AgyEnabled(){return GetPrivateProfileIntW(L"CodexQuota",L"AgyEnabled",0,ActiveConfig().c_str())!=0;}
 static bool AgyJitter(){return GetPrivateProfileIntW(L"CodexQuota",L"AgyJitter",0,ActiveConfig().c_str())!=0;}
+static std::wstring ActiveAgyProfileId(){
+    const auto id=agy::LoadActiveProfileId(ActiveConfig());
+    return !id.empty() && agy::FindProfile(id)?id:std::wstring{};
+}
+static std::wstring ProfileDisplayName(const std::wstring& id){
+    if(id.empty())return {};
+    if(auto found=agy::FindProfile(id))return found->name;
+    return {};
+}
 struct Options {
     unsigned seconds=Refresh(),agySeconds=AgyRefresh();
-    std::wstring path=ConfigPath();
-    bool saved=false,showUsed=ShowUsed(),agyEnabled=AgyEnabled(),agyJitter=AgyJitter();
+    std::wstring path=ConfigPath(),agyProfile=ActiveAgyProfileId();
+    std::vector<agy::Profile> profiles=agy::ListProfiles();
+    bool saved=false,showUsed=ShowUsed(),agyEnabled=AgyEnabled(),agyJitter=AgyJitter(),profileDeleted=false;
 };
+static void PopulateProfileCombo(HWND dialog,Options& o,const std::wstring& selectId){
+    o.profiles=agy::ListProfiles();
+    HWND combo=GetDlgItem(dialog,109);
+    SendMessageW(combo,CB_RESETCONTENT,0,0);
+    SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"默认 agy CLI 账号"));
+    int selected=0;
+    for(size_t i=0;i<o.profiles.size();++i){
+        SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(o.profiles[i].name.c_str()));
+        if(agy::EqualProxyName(o.profiles[i].id,selectId))selected=static_cast<int>(i+1);
+    }
+    SendMessageW(combo,CB_SETCURSEL,selected,0);
+    EnableWindow(GetDlgItem(dialog,110),selected>0);
+    EnableWindow(GetDlgItem(dialog,111),selected>0);
+}
+static std::wstring SelectedProfileId(HWND dialog,const Options& o){
+    const LRESULT sel=SendDlgItemMessageW(dialog,109,CB_GETCURSEL,0,0);
+    if(sel<=0 || static_cast<size_t>(sel-1)>=o.profiles.size())return {};
+    return o.profiles[static_cast<size_t>(sel-1)].id;
+}
 static bool ReadInterval(HWND dialog,int editId,int unitId,const wchar_t* error,unsigned& seconds){
     BOOL valid=FALSE;
     const UINT amount=GetDlgItemInt(dialog,editId,&valid,FALSE);
@@ -60,7 +92,7 @@ static INT_PTR CALLBACK OptionsProc(HWND dialog,UINT message,WPARAM wp,LPARAM lp
     if(message==WM_INITDIALOG){
         o=reinterpret_cast<Options*>(lp);SetWindowLongPtrW(dialog,DWLP_USER,lp);
         int dpi=static_cast<int>(GetDpiForWindow(dialog));
-        SetWindowPos(dialog,nullptr,0,0,MulDiv(490,dpi,96),MulDiv(461,dpi,96),SWP_NOMOVE|SWP_NOZORDER);
+        SetWindowPos(dialog,nullptr,0,0,MulDiv(490,dpi,96),MulDiv(565,dpi,96),SWP_NOMOVE|SWP_NOZORDER);
         auto add=[&](const wchar_t* cls,const wchar_t* text,DWORD style,int x,int y,int w,int h,int id){
             auto c=CreateWindowExW(0,cls,text,WS_CHILD|WS_VISIBLE|style,MulDiv(x,dpi,96),MulDiv(y,dpi,96),MulDiv(w,dpi,96),MulDiv(h,dpi,96),dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),moduleHandle,nullptr);
             SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),TRUE);return c;
@@ -76,48 +108,113 @@ static INT_PTR CALLBACK OptionsProc(HWND dialog,UINT message,WPARAM wp,LPARAM lp
             SendMessageW(unit,CB_SETCURSEL,mins?1:0,0);
         };
         addInterval(L"Codex 查询间隔（5 秒至 30 分钟）",o->seconds,14,100,101);
-        add(L"STATIC",L"Codex 程序路径（留空自动检测）",0,16,87,430,24,0);
-        add(L"EDIT",o->path.c_str(),WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,116,440,27,102);
-        add(L"STATIC",L"显示内容",0,16,160,110,24,0);
-        auto mode=add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,136,157,260,100,104);
+        add(L"STATIC",L"Codex 程序路径（留空自动检测）",0,16,84,430,24,0);
+        add(L"EDIT",o->path.c_str(),WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,112,440,27,102);
+        add(L"STATIC",L"显示内容",0,16,154,110,24,0);
+        auto mode=add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,136,151,260,100,104);
         SendMessageW(mode,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"剩余量"));
         SendMessageW(mode,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"使用量"));
         SendMessageW(mode,CB_SETCURSEL,o->showUsed?1:0,0);
-        add(L"BUTTON",L"启用 agy CLI 额度查询",WS_TABSTOP|BS_AUTOCHECKBOX,16,205,440,27,105);
+        add(L"BUTTON",L"启用 agy CLI 额度查询",WS_TABSTOP|BS_AUTOCHECKBOX,16,194,440,25,105);
         CheckDlgButton(dialog,105,o->agyEnabled?BST_CHECKED:BST_UNCHECKED);
-        addInterval(L"agy 查询间隔（5 秒至 30 分钟）",o->agySeconds,237,106,107);
-        add(L"BUTTON",L"agy 查询间隔随机波动（±10%）",WS_TABSTOP|BS_AUTOCHECKBOX,16,299,440,24,108);
+        addInterval(L"agy 查询间隔（5 秒至 30 分钟）",o->agySeconds,224,106,107);
+        add(L"BUTTON",L"agy 查询间隔随机波动（±10%）",WS_TABSTOP|BS_AUTOCHECKBOX,16,286,440,24,108);
         CheckDlgButton(dialog,108,o->agyJitter?BST_CHECKED:BST_UNCHECKED);
-        add(L"STATIC",L"保存后查询开关立即生效；重启 TrafficMonitor 后更新显示列表。",0,16,330,445,22,0);
-        add(L"STATIC",L"首次使用请在终端运行 agy 并登录。",0,16,352,445,22,0);
-        add(L"BUTTON",L"保存",WS_TABSTOP|BS_DEFPUSHBUTTON,256,379,90,30,IDOK);
-        add(L"BUTTON",L"取消",WS_TABSTOP,360,379,90,30,IDCANCEL);
+        add(L"STATIC",L"agy 账号（独立账号由官方 agy CLI 隔离保存，不影响默认登录）",0,16,318,445,22,0);
+        add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,16,342,250,180,109);
+        add(L"BUTTON",L"重新登录",WS_TABSTOP,274,342,96,27,110);
+        add(L"BUTTON",L"删除",WS_TABSTOP,378,342,78,27,111);
+        auto nameEdit=add(L"EDIT",L"",WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,16,378,322,27,112);
+        SendMessageW(nameEdit,0x1501/*EM_SETCUEBANNER*/,TRUE,reinterpret_cast<LPARAM>(L"输入新账号名称（如：工作号）"));
+        add(L"BUTTON",L"添加并登录",WS_TABSTOP,346,378,110,27,113);
+        PopulateProfileCombo(dialog,*o,o->agyProfile);
+        add(L"STATIC",L"保存后查询与账号切换立即生效；重启 TrafficMonitor 后更新显示列表。",0,16,416,445,22,0);
+        add(L"STATIC",L"独立账号将在默认浏览器中打开官方登录，完成后点「立即刷新额度」。",0,16,438,445,22,0);
+        add(L"BUTTON",L"保存",WS_TABSTOP|BS_DEFPUSHBUTTON,256,472,90,30,IDOK);
+        add(L"BUTTON",L"取消",WS_TABSTOP,360,472,90,30,IDCANCEL);
         SetFocus(GetDlgItem(dialog,100));return FALSE;
     }
-    if(message==WM_COMMAND && LOWORD(wp)==IDOK && o){
-        unsigned seconds,agySeconds;
-        if(!ReadInterval(dialog,100,101,L"Codex 请输入 5–1800 秒，或 1–30 分钟。",seconds) ||
-           !ReadInterval(dialog,106,107,L"agy 请输入 5–1800 秒，或 1–30 分钟。",agySeconds))return TRUE;
-        wchar_t path[32768]{};GetDlgItemTextW(dialog,102,path,32768);
-        if(*path){std::error_code ec;fs::path p(path);if(!p.is_absolute() || p.extension()!=L".exe" || !fs::is_regular_file(p,ec)){MessageBoxW(dialog,L"请输入实际 codex.exe 的绝对路径，或留空。",L"程序路径",MB_OK|MB_ICONWARNING);return TRUE;}}
-        bool showUsed=SendDlgItemMessageW(dialog,104,CB_GETCURSEL,0,0)==1;
-        bool agyEnabled=IsDlgButtonChecked(dialog,105)==BST_CHECKED;
-        const bool jitter=IsDlgButtonChecked(dialog,108)==BST_CHECKED;
-        const auto agyValue=std::to_wstring(agySeconds);
-        auto config=UserConfig();std::error_code ec;fs::create_directories(config.parent_path(),ec);
-        auto value=std::to_wstring(seconds);
-        if(ec || !WritePrivateProfileStringW(L"CodexQuota",L"CodexPath",path,config.c_str()) ||
-           !WritePrivateProfileStringW(L"CodexQuota",L"RefreshSeconds",value.c_str(),config.c_str()) ||
-           !WritePrivateProfileStringW(L"CodexQuota",L"AgyRefreshSeconds",agyValue.c_str(),config.c_str()) ||
-           !WritePrivateProfileStringW(L"CodexQuota",L"AgyJitter",jitter?L"1":L"0",config.c_str()) ||
-           !WritePrivateProfileStringW(L"CodexQuota",L"ShowUsed",showUsed?L"1":L"0",config.c_str()) ||
-           !WritePrivateProfileStringW(L"CodexQuota",L"AgyEnabled",agyEnabled?L"1":L"0",config.c_str())){
-            MessageBoxW(dialog,L"配置保存失败，请检查配置目录权限。",L"Codex Quota",MB_OK|MB_ICONERROR);return TRUE;
+    if(message==WM_COMMAND && o){
+        const WORD id=LOWORD(wp),notify=HIWORD(wp);
+        if(id==109 && notify==CBN_SELCHANGE){
+            const bool custom=!SelectedProfileId(dialog,*o).empty();
+            EnableWindow(GetDlgItem(dialog,110),custom);
+            EnableWindow(GetDlgItem(dialog,111),custom);
+            return TRUE;
         }
-        o->seconds=seconds;o->agySeconds=agySeconds;o->agyJitter=jitter;o->showUsed=showUsed;o->agyEnabled=agyEnabled;
-        o->saved=true;EndDialog(dialog,IDOK);return TRUE;
+        if(id==110){
+            const auto profileId=SelectedProfileId(dialog,*o);
+            if(profileId.empty())return TRUE;
+            std::wstring error;
+            if(!agy::LaunchProfileLogin(profileId,error))
+                MessageBoxW(dialog,error.c_str(),L"agy 账号登录",MB_OK|MB_ICONERROR);
+            return TRUE;
+        }
+        if(id==111){
+            const LRESULT sel=SendDlgItemMessageW(dialog,109,CB_GETCURSEL,0,0);
+            if(sel<=0 || static_cast<size_t>(sel-1)>=o->profiles.size())return TRUE;
+            const auto target=o->profiles[static_cast<size_t>(sel-1)];
+            const std::wstring prompt=L"确定删除独立账号「"+target.name+L"」及其隔离目录吗？\n\n这不会影响默认 agy CLI 账号。";
+            if(MessageBoxW(dialog,prompt.c_str(),L"删除 agy 账号",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return TRUE;
+            std::wstring error;
+            if(!agy::DeleteProfile(target.id,error)){
+                MessageBoxW(dialog,error.c_str(),L"删除 agy 账号",MB_OK|MB_ICONERROR);
+                return TRUE;
+            }
+            if(agy::EqualProxyName(o->agyProfile,target.id)){
+                o->agyProfile.clear();
+                o->profileDeleted=true;
+                auto config=UserConfig();std::error_code ec;fs::create_directories(config.parent_path(),ec);
+                if(!ec)agy::SaveActiveProfileId(config,L"");
+            }
+            PopulateProfileCombo(dialog,*o,L"");
+            return TRUE;
+        }
+        if(id==113){
+            wchar_t name[256]{};GetDlgItemTextW(dialog,112,name,256);
+            std::wstring error;
+            auto created=agy::CreateProfile(name,error);
+            if(!created){
+                MessageBoxW(dialog,error.c_str(),L"添加 agy 账号",MB_OK|MB_ICONWARNING);
+                SetFocus(GetDlgItem(dialog,112));
+                return TRUE;
+            }
+            SetDlgItemTextW(dialog,112,L"");
+            PopulateProfileCombo(dialog,*o,created->id);
+            CheckDlgButton(dialog,105,BST_CHECKED);
+            if(!agy::LaunchProfileLogin(created->id,error))
+                MessageBoxW(dialog,error.c_str(),L"agy 账号登录",MB_OK|MB_ICONERROR);
+            return TRUE;
+        }
+        if(id==IDOK){
+            unsigned seconds,agySeconds;
+            if(!ReadInterval(dialog,100,101,L"Codex 请输入 5–1800 秒，或 1–30 分钟。",seconds) ||
+               !ReadInterval(dialog,106,107,L"agy 请输入 5–1800 秒，或 1–30 分钟。",agySeconds))return TRUE;
+            wchar_t path[32768]{};GetDlgItemTextW(dialog,102,path,32768);
+            if(*path){std::error_code ec;fs::path p(path);if(!p.is_absolute() || p.extension()!=L".exe" || !fs::is_regular_file(p,ec)){MessageBoxW(dialog,L"请输入实际 codex.exe 的绝对路径，或留空。",L"程序路径",MB_OK|MB_ICONWARNING);return TRUE;}}
+            bool showUsed=SendDlgItemMessageW(dialog,104,CB_GETCURSEL,0,0)==1;
+            bool agyEnabled=IsDlgButtonChecked(dialog,105)==BST_CHECKED;
+            const bool jitter=IsDlgButtonChecked(dialog,108)==BST_CHECKED;
+            const auto selectedProfile=SelectedProfileId(dialog,*o);
+            const auto agyValue=std::to_wstring(agySeconds);
+            auto config=UserConfig();std::error_code ec;fs::create_directories(config.parent_path(),ec);
+            auto value=std::to_wstring(seconds);
+            if(ec || !WritePrivateProfileStringW(L"CodexQuota",L"CodexPath",path,config.c_str()) ||
+               !WritePrivateProfileStringW(L"CodexQuota",L"RefreshSeconds",value.c_str(),config.c_str()) ||
+               !WritePrivateProfileStringW(L"CodexQuota",L"AgyRefreshSeconds",agyValue.c_str(),config.c_str()) ||
+               !WritePrivateProfileStringW(L"CodexQuota",L"AgyJitter",jitter?L"1":L"0",config.c_str()) ||
+               !WritePrivateProfileStringW(L"CodexQuota",L"ShowUsed",showUsed?L"1":L"0",config.c_str()) ||
+               !WritePrivateProfileStringW(L"CodexQuota",L"AgyEnabled",agyEnabled?L"1":L"0",config.c_str()) ||
+               !agy::SaveActiveProfileId(config,selectedProfile)){
+                MessageBoxW(dialog,L"配置保存失败，请检查配置目录权限。",L"Codex Quota",MB_OK|MB_ICONERROR);return TRUE;
+            }
+            o->seconds=seconds;o->agySeconds=agySeconds;o->agyJitter=jitter;o->showUsed=showUsed;o->agyEnabled=agyEnabled;
+            o->agyProfile=selectedProfile;
+            o->saved=true;EndDialog(dialog,IDOK);return TRUE;
+        }
+        if(id==IDCANCEL){EndDialog(dialog,IDCANCEL);return TRUE;}
     }
-    if(message==WM_CLOSE || (message==WM_COMMAND && LOWORD(wp)==IDCANCEL)){EndDialog(dialog,IDCANCEL);return TRUE;}
+    if(message==WM_CLOSE){EndDialog(dialog,IDCANCEL);return TRUE;}
     return FALSE;
 }
 class Plugin;
@@ -193,17 +290,15 @@ static fs::path FindOnPath(const wchar_t* file){
     return {};
 }
 
-static QueryResult ReadAgyCli(HANDLE cancel){
+static QueryResult ReadAgyCli(HANDLE cancel,const std::wstring& profileId){
     auto failure=[](const wchar_t* reason){return QueryResult{{},QueryState::Unavailable,reason};};
-    std::error_code ec;
-    fs::path exe=fs::path(Env(L"LOCALAPPDATA"))/L"agy/bin/agy.exe";
-    if(!exe.is_absolute() || !fs::is_regular_file(exe,ec))exe=FindOnPath(L"agy.exe");
+    fs::path exe=agy::FindAgyExe();
     if(exe.empty())return failure(L"CLI");
     std::optional<agy::Proxy> proxy;
     if(!agy::ResolveCliProxy(cancel,proxy))return failure(L"PROXY");
     if(Cancelled(cancel))return {};
-    auto environment=agy::BackgroundCliEnvironment(proxy?&*proxy:nullptr);
-    if(environment.empty())return failure(L"EXEC");
+    auto environment=agy::ProfileCliEnvironment(profileId,proxy?&*proxy:nullptr);
+    if(environment.empty())return failure(profileId.empty()?L"EXEC":L"ACCT");
     Handle output,process,job;
     if(StartCli(exe,L"-p /usage --output-format json",environment.data(),nullptr,output,process,job))
         return failure(L"EXEC");
@@ -244,12 +339,47 @@ class CodexQuery {
         Diagnostic("query_failed",{{"phase",stage},{"reason",Utf8(why)},{"last_win32",GetLastError()},{"elapsed_ms",GetTickCount64()-queryStarted}});
         return {{},QueryState::Error,why};
     }
+    static std::tuple<unsigned long long,unsigned long long,unsigned long long,std::wstring> ReleaseOrder(const std::wstring& name){
+        unsigned long long parts[3]{};
+        size_t pos=0;
+        for(int i=0;i<3 && pos<name.size();++i){
+            size_t start=pos;
+            while(pos<name.size() && name[pos]>=L'0' && name[pos]<=L'9')++pos;
+            if(pos==start)break;
+            parts[i]=std::wcstoull(name.c_str()+start,nullptr,10);
+            if(pos<name.size() && name[pos]==L'.')++pos; else break;
+        }
+        return {parts[0],parts[1],parts[2],name};
+    }
+    static fs::path FindStandaloneCodex(const fs::path& codexHome){
+        std::error_code ec;
+        if(!codexHome.is_absolute())return {};
+        fs::path current=codexHome/L"packages/standalone/current/bin/codex.exe";
+        if(fs::is_regular_file(current,ec))return current;
+        fs::path releases=codexHome/L"packages/standalone/releases";
+        if(!fs::is_directory(releases,ec))return {};
+        fs::path best;
+        std::tuple<unsigned long long,unsigned long long,unsigned long long,std::wstring> bestOrder{};
+        size_t visited=0;
+        for(fs::directory_iterator it(releases,fs::directory_options::skip_permission_denied,ec),end;it!=end && !ec && visited++<200;it.increment(ec)){
+            if(!it->is_directory(ec))continue;
+            fs::path candidate=it->path()/L"bin/codex.exe";
+            if(!fs::is_regular_file(candidate,ec))continue;
+            auto order=ReleaseOrder(it->path().filename().wstring());
+            if(best.empty() || order>bestOrder){best=candidate;bestOrder=std::move(order);}
+        }
+        return best;
+    }
     static fs::path FindCodex(){
         auto configured=ConfigPath();std::error_code ec;
         if(!configured.empty()){fs::path p(configured);return p.is_absolute() && p.extension()==L".exe" && fs::is_regular_file(p,ec)?p:fs::path{};}
         fs::path desktop=fs::path(Env(L"LOCALAPPDATA"))/L"Programs/OpenAI/Codex/bin/codex.exe";
         if(desktop.is_absolute() && fs::is_regular_file(desktop,ec))return desktop;
         auto fromPath=FindOnPath(L"codex.exe");if(!fromPath.empty())return fromPath;
+        auto customHome=Env(L"CODEX_HOME");
+        if(!customHome.empty()){auto standalone=FindStandaloneCodex(fs::path(customHome));if(!standalone.empty())return standalone;}
+        auto userProfile=Env(L"USERPROFILE");
+        if(!userProfile.empty()){auto standalone=FindStandaloneCodex(fs::path(userProfile)/L".codex");if(!standalone.empty())return standalone;}
         auto npm=fs::path(Env(L"APPDATA"))/L"npm/node_modules/@openai";
         if(fs::is_directory(npm,ec)){size_t visited=0;for(fs::recursive_directory_iterator it(npm,fs::directory_options::skip_permission_denied,ec),end;it!=end && !ec && visited++<3000;it.increment(ec)){if(it.depth()>8){it.disable_recursion_pending();continue;}if(it->path().filename()==L"codex.exe" && it->is_regular_file(ec))return it->path();}}
         return {};
@@ -337,6 +467,8 @@ class Plugin:public ITMPlugin {
     bool agyJitter=AgyJitter();
     std::mt19937 random{GetTickCount()^GetCurrentProcessId()};
     bool showUsed=ShowUsed(),agyEnabled=AgyEnabled();
+    std::wstring agyProfile=ActiveAgyProfileId();
+    std::wstring agyProfileName=ProfileDisplayName(agyProfile);
     // TrafficMonitor caches the item pointers once per plugin load.
     const int registeredItemCount=agyEnabled?ItemCount:ItemsPerView;
     COLORREF textColor=RGB(0,0,0);bool hasColor=false;
@@ -374,13 +506,15 @@ class Plugin:public ITMPlugin {
         try{
             if(isAgy){
                 unsigned seconds;
+                std::wstring profileId;
                 {
                     std::lock_guard<std::mutex> g(lock);
                     seconds=AgyRefresh();
+                    profileId=agyProfile;
                     if(!Cancelled(cancel)){poll.interval=seconds;agyJitter=AgyJitter();}
                 }
-                result=ReadAgyCli(cancel);
-                if(!Cancelled(cancel))Diagnostic("agy_usage",{{"status",result.state==QueryState::Ready?"ready":Utf8(result.message)},{"elapsed_ms",GetTickCount64()-started}});
+                result=ReadAgyCli(cancel,profileId);
+                if(!Cancelled(cancel))Diagnostic("agy_usage",{{"status",result.state==QueryState::Ready?"ready":Utf8(result.message)},{"isolated_profile",!profileId.empty()},{"elapsed_ms",GetTickCount64()-started}});
             }
             else {
                 auto seconds=Refresh();
@@ -462,6 +596,10 @@ public:
         };
         append(codexPoll,codexPoll.result.quota,L"codex ");
         if(agyEnabled){
+            if(!agyProfile.empty() && !agyProfileName.empty()){
+                if(!text.empty())text+=L'\n';
+                text+=L"agy 账号: "+agyProfileName;
+            }
             append(agyPoll,agyPoll.result.agy.gemini,L"agy Gemini ");
             append(agyPoll,agyPoll.result.agy.claudeGpt,L"agy Claude/GPT ");
         }
@@ -482,9 +620,58 @@ public:
         frame.normalText=hasColor?textColor:dark?RGB(240,240,240):RGB(20,20,20);
         return frame;
     }
-    int GetCommandCount()override{return 2;}
-    const wchar_t* GetCommandName(int n)override{return n==0?L"立即刷新额度":n==1?L"打开诊断日志":nullptr;}
-    void OnPluginCommand(int n,void*,void*)override{
+    void SwitchAgyProfile(const std::wstring& profileId,const std::wstring& profileName){
+        auto config=UserConfig();std::error_code ec;fs::create_directories(config.parent_path(),ec);
+        if(!ec)agy::SaveActiveProfileId(config,profileId);
+        {
+            std::lock_guard<std::mutex> g(lock);
+            agyProfile=profileId;
+            agyProfileName=profileName;
+            agyPoll.result={};
+            agyPoll.next=0;
+            if(agyPoll.cancel.h)SetEvent(agyPoll.cancel.h);
+        }
+        DataRequired();
+    }
+    void ShowProfileMenu(HWND parent){
+        auto profiles=agy::ListProfiles();
+        std::wstring current;
+        {
+            std::lock_guard<std::mutex> g(lock);
+            current=agyProfile;
+        }
+        HMENU menu=CreatePopupMenu();
+        if(!menu)return;
+        AppendMenuW(menu,MF_STRING|(current.empty()?MF_CHECKED:MF_UNCHECKED),1,L"默认 agy CLI 账号");
+        if(!profiles.empty()){
+            AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+            for(size_t i=0;i<profiles.size();++i){
+                const UINT flags=MF_STRING|(agy::EqualProxyName(profiles[i].id,current)?MF_CHECKED:MF_UNCHECKED);
+                AppendMenuW(menu,flags,static_cast<UINT_PTR>(i+2),profiles[i].name.c_str());
+            }
+        }
+        HWND host=parent;
+        HWND temp=nullptr;
+        if(!host || !IsWindow(host)){
+            temp=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,0,0,0,0,nullptr,nullptr,moduleHandle,nullptr);
+            host=temp;
+        }
+        POINT pt{};GetCursorPos(&pt);
+        if(host)SetForegroundWindow(host);
+        const UINT chosen=host?static_cast<UINT>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,host,nullptr)):0;
+        if(host)PostMessageW(host,WM_NULL,0,0);
+        if(temp)DestroyWindow(temp);
+        DestroyMenu(menu);
+        if(chosen==1){
+            SwitchAgyProfile(L"",L"");
+        }else if(chosen>=2 && static_cast<size_t>(chosen-2)<profiles.size()){
+            const auto& selected=profiles[static_cast<size_t>(chosen-2)];
+            SwitchAgyProfile(selected.id,selected.name);
+        }
+    }
+    int GetCommandCount()override{return 3;}
+    const wchar_t* GetCommandName(int n)override{return n==0?L"立即刷新额度":n==1?L"打开诊断日志":n==2?L"切换 agy 账号...":nullptr;}
+    void OnPluginCommand(int n,void* parent,void*)override{
         if(n==0){
             {
                 std::lock_guard<std::mutex> g(lock);
@@ -493,6 +680,7 @@ public:
             }
             DataRequired();
         }else if(n==1){Diagnostic("log_opened");auto path=DiagnosticPath();if(!path.empty())ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);}
+        else if(n==2){ShowProfileMenu(static_cast<HWND>(parent));}
     }
     OptionReturn ShowOptionsDialog(void* parent)override{
         Options options;
@@ -500,17 +688,31 @@ public:
         dialog->style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER;dialog->cx=260;dialog->cy=170;
         auto tail=reinterpret_cast<WORD*>(memory+sizeof(DLGTEMPLATE));*tail++=0;*tail++=0;const wchar_t title[]=L"Codex Quota 设置";memcpy(tail,title,sizeof(title));
         DialogBoxIndirectParamW(moduleHandle,dialog,static_cast<HWND>(parent),OptionsProc,reinterpret_cast<LPARAM>(&options));
-        if(!options.saved)return OR_OPTION_UNCHANGED;
+        if(!options.saved){
+            if(options.profileDeleted){
+                std::lock_guard<std::mutex> g(lock);
+                agyProfile.clear();
+                agyProfileName.clear();
+                agyPoll.result={};
+                agyPoll.next=0;
+                if(agyPoll.cancel.h)SetEvent(agyPoll.cancel.h);
+                return OR_OPTION_CHANGED;
+            }
+            return OR_OPTION_UNCHANGED;
+        }
         std::lock_guard<std::mutex> g(lock);
+        const bool profileChanged=!agy::EqualProxyName(agyProfile,options.agyProfile);
         const bool agyTimingChanged=agyPoll.interval!=options.agySeconds || agyJitter!=options.agyJitter;
         codexPoll.interval=options.seconds;showUsed=options.showUsed;
         agyPoll.interval=options.agySeconds;agyJitter=options.agyJitter;
-        if(!agyEnabled || !options.agyEnabled)agyPoll.next=0;
+        agyProfile=options.agyProfile;
+        agyProfileName=ProfileDisplayName(agyProfile);
+        if(!agyEnabled || !options.agyEnabled || profileChanged)agyPoll.next=0;
         else if(agyTimingChanged && agyPoll.fetched && agyPoll.next && !agyPoll.cancel.h)ScheduleNext(agyPoll);
         agyEnabled=options.agyEnabled;
         codexPoll.next=0;
         if(codexPoll.cancel.h)SetEvent(codexPoll.cancel.h);
-        if(!agyEnabled){
+        if(!agyEnabled || profileChanged){
             agyPoll.result={};
             if(agyPoll.cancel.h)SetEvent(agyPoll.cancel.h);
         }

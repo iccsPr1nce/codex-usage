@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include "Quota.h"
 
@@ -183,11 +184,13 @@ inline Proxy ResolveProxy(HINTERNET session,const wchar_t* url,const wchar_t* ho
 
 // CreateProcess needs a sorted, double-NUL-terminated Unicode environment.
 // Copy from a snapshot so simultaneous Codex queries keep the host environment.
-inline std::vector<wchar_t> CliEnvironment(const wchar_t* inherited,const Proxy* proxy){
+using CliOverrides=std::vector<std::pair<std::wstring,std::wstring>>;
+inline std::vector<wchar_t> CliEnvironment(const wchar_t* inherited,const Proxy* proxy,
+    const CliOverrides& overrides={}){
     std::vector<std::wstring> entries{L"AGY_CLI_DISABLE_AUTO_UPDATE=true"};
     for(auto p=inherited;*p;p+=wcslen(p)+1){
         std::wstring_view entry(p);
-        auto name=entry.substr(0,entry.find(L'='));
+        auto name=entry.substr(0,entry.find(L'=',1));
         if(EqualProxyName(name,L"AGY_CLI_DISABLE_AUTO_UPDATE"))continue;
         if(proxy && (EqualProxyName(name,L"HTTPS_PROXY") || EqualProxyName(name,L"HTTP_PROXY") ||
                      EqualProxyName(name,L"ALL_PROXY") || EqualProxyName(name,L"NO_PROXY")))continue;
@@ -199,6 +202,15 @@ inline std::vector<wchar_t> CliEnvironment(const wchar_t* inherited,const Proxy*
         entries.push_back(L"HTTPS_PROXY="+address);
     }
     if(proxy && !proxy->bypass.empty())entries.push_back(L"NO_PROXY="+proxy->bypass);
+    for(const auto& overrideEntry:overrides){
+        const auto& key=overrideEntry.first;
+        const auto& value=overrideEntry.second;
+        if(key.empty() || key.find(L'=')!=key.npos || key.find(L'\0')!=key.npos || value.find(L'\0')!=value.npos)return {};
+        entries.erase(std::remove_if(entries.begin(),entries.end(),[&](const std::wstring& entry){
+            return EqualProxyName(std::wstring_view(entry).substr(0,entry.find(L'=',1)),key);
+        }),entries.end());
+        entries.push_back(key+L"="+value);
+    }
     std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b){
         const auto nameLength=[](const std::wstring& entry){return static_cast<int>(entry.find(L'=',1));};
         return CompareStringOrdinal(a.data(),nameLength(a),b.data(),nameLength(b),TRUE)==CSTR_LESS_THAN;
@@ -209,10 +221,17 @@ inline std::vector<wchar_t> CliEnvironment(const wchar_t* inherited,const Proxy*
     return block;
 }
 
-inline std::vector<wchar_t> BackgroundCliEnvironment(const Proxy* proxy){
+inline std::vector<wchar_t> CurrentCliEnvironment(const Proxy* proxy,const CliOverrides& overrides){
     const std::unique_ptr<wchar_t,decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(),FreeEnvironmentStringsW);
     if(!inherited)return {};
-    return CliEnvironment(inherited.get(),proxy);
+    return CliEnvironment(inherited.get(),proxy,overrides);
+}
+
+inline std::vector<wchar_t> BackgroundCliEnvironment(const Proxy* proxy,CliOverrides overrides={}){
+    // Even print mode can start OAuth. agy uses manual URL entry for SSH sessions,
+    // bypassing its Windows browser launcher. The caller bounds the wait for sign-in.
+    overrides.emplace_back(L"SSH_TTY",L"noninteractive");
+    return CurrentCliEnvironment(proxy,overrides);
 }
 
 inline bool ResolveCliProxy(HANDLE cancel,std::optional<Proxy>& selected){

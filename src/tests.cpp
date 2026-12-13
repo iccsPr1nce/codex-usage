@@ -8,6 +8,7 @@
 #include "Quota.h"
 #include "PollInterval.h"
 #include "AgyUsage.h"
+#include "AgyProfiles.h"
 #include "Rendering.h"
 #include "Diagnostics.h"
 #include "PluginInterface.h"
@@ -39,7 +40,9 @@ static void Settings(ITMPlugin* p){
     auto registeredAgy=p->GetItem(6);
     for(int test=0;test<4;++test){
         std::thread driver([&]{HWND dialog=nullptr;for(int i=0;i<200 && !dialog;++i){dialog=OwnWindow(L"Codex Quota 设置");Sleep(25);}if(!dialog)ExitProcess(20);ShowWindow(dialog,SW_HIDE);
-            RECT area{};GetClientRect(dialog,&area);for(int id:{100,101,102,104,105,106,107,108,IDOK,IDCANCEL}){auto child=GetDlgItem(dialog,id);RECT r{};GetWindowRect(child,&r);MapWindowPoints(nullptr,dialog,reinterpret_cast<POINT*>(&r),2);assert(child && r.right<=area.right && r.bottom<=area.bottom);}
+            RECT area{};GetClientRect(dialog,&area);for(int id:{100,101,102,104,105,106,107,108,109,110,111,112,113,IDOK,IDCANCEL}){auto child=GetDlgItem(dialog,id);RECT r{};GetWindowRect(child,&r);MapWindowPoints(nullptr,dialog,reinterpret_cast<POINT*>(&r),2);assert(child && r.right<=area.right && r.bottom<=area.bottom);}
+            assert(SendDlgItemMessageW(dialog,109,CB_GETCURSEL,0,0)==0);
+            assert(!IsWindowEnabled(GetDlgItem(dialog,110)) && !IsWindowEnabled(GetDlgItem(dialog,111)));
             bool mins=test%2;SendDlgItemMessageW(dialog,104,CB_SETCURSEL,mins?1:0,0);SendDlgItemMessageW(dialog,101,CB_SETCURSEL,mins?1:0,0);
             if(test==0)assert((IsDlgButtonChecked(dialog,105)==BST_CHECKED)==(registeredAgy!=nullptr));
             CheckDlgButton(dialog,105,mins?BST_CHECKED:BST_UNCHECKED);
@@ -283,7 +286,10 @@ int wmain(int argc,wchar_t** argv){
     if(argc==2)assert(registeredCount==ItemsPerView);
     CheckRegisteredItems(p,registeredCount);
     assert(std::wstring(p->GetInfo(ITMPlugin::TMI_VERSION))==L"1.8.0");
+    assert(p->GetCommandCount()==3);
     assert(std::wstring(p->GetCommandName(0))==L"立即刷新额度");
+    assert(std::wstring(p->GetCommandName(1))==L"打开诊断日志");
+    assert(std::wstring(p->GetCommandName(2))==L"切换 agy 账号...");
     if(argc>2 && std::wstring(argv[2])==L"--settings")Settings(p);
     else if(argc>2 && (std::wstring(argv[2])==L"--live" || std::wstring(argv[2])==L"--live-switch")){
         bool ready=false;for(int i=0;i<200;++i){p->DataRequired();if(std::wstring(p->GetItem(0)->GetItemValueText())!=L"..." && std::wstring(p->GetItem(1)->GetItemValueText())!=L"..."){ready=true;break;}Sleep(250);}assert(ready);
@@ -332,6 +338,30 @@ int wmain(int argc,wchar_t** argv){
                 std::ifstream diagnostics(profile.directory/L"TrafficMonitor/CodexQuota.log");
                 std::string contents((std::istreambuf_iterator<char>(diagnostics)),{});
                 assert(contents.find("mock-private")==contents.npos);
+
+                // Verify isolated agy profile selection, tooltip header, and privacy in logs.
+                auto profilesRoot=profile.directory/L"AgyProfilesTest";
+                assert(SetEnvironmentVariableW(L"CODEXQUOTA_AGY_PROFILES_ROOT",profilesRoot.c_str()));
+                std::wstring err;
+                auto created=agy::CreateProfile(L"WorkSecretName",err);
+                assert(created && err.empty());
+                assert(agy::SaveActiveProfileId(config,created->id));
+                assert(FreeLibrary(dll));
+                for(int i=0;i<200 && GetModuleHandleW(L"CodexQuota.dll");++i)Sleep(25);
+                assert(!GetModuleHandleW(L"CodexQuota.dll"));
+                dll=LoadLibraryW(argv[1]);assert(dll);
+                entry=reinterpret_cast<ITMPlugin*(*)()>(GetProcAddress(dll,"TMPluginGetInstance"));assert(entry);
+                p=entry();
+                p->DataRequired();
+                for(int i=0;i<1200 && std::wstring(p->GetItem(12)->GetItemValueText())==L"...";++i)Sleep(25);
+                assert(std::wstring(p->GetItem(12)->GetItemValueText())==L"50%");
+                std::wstring tip=p->GetTooltipInfo();
+                assert(tip.find(L"\nagy 账号: WorkSecretName\nagy Gemini 5h: ")!=std::wstring::npos);
+                std::ifstream diagnostics2(profile.directory/L"TrafficMonitor/CodexQuota.log");
+                std::string contents2((std::istreambuf_iterator<char>(diagnostics2)),{});
+                assert(contents2.find("WorkSecretName")==contents2.npos);
+                assert(agy::SaveActiveProfileId(config,L""));
+                assert(SetEnvironmentVariableW(L"CODEXQUOTA_AGY_PROFILES_ROOT",nullptr));
             }
             assert(FreeLibrary(dll));
             for(int i=0;i<200 && GetModuleHandleW(L"CodexQuota.dll");++i)Sleep(25);
@@ -339,6 +369,36 @@ int wmain(int argc,wchar_t** argv){
         }
         std::cout<<"PASS: registered 6 items when disabled or unset, 24 when enabled\n";
         std::cout<<"PASS: offline Codex RPC worker, agy disabled, unload during a poll\n";
+
+        // Verify standalone .codex/packages/standalone/{releases,current} fallback when CodexPath is blank.
+        assert(WritePrivateProfileStringW(L"CodexQuota",L"CodexPath",L"",config.c_str()));
+        assert(SetEnvironmentVariableW(L"PATH",L""));
+        assert(SetEnvironmentVariableW(L"CODEX_HOME",nullptr));
+        assert(SetEnvironmentVariableW(L"USERPROFILE",profile.directory.c_str()));
+        auto oldRel=profile.directory/L".codex/packages/standalone/releases/0.99.0-x86_64-pc-windows-msvc/bin/codex.exe";
+        auto newRel=profile.directory/L".codex/packages/standalone/releases/0.172.0-x86_64-pc-windows-msvc/bin/codex.exe";
+        std::filesystem::create_directories(oldRel.parent_path());
+        std::filesystem::create_directories(newRel.parent_path());
+        {std::ofstream bad(oldRel);bad<<"not-an-exe";}
+        std::filesystem::copy_file(std::filesystem::absolute(argv[0]),newRel);
+        dll=LoadLibraryW(argv[1]);assert(dll);
+        entry=reinterpret_cast<ITMPlugin*(*)()>(GetProcAddress(dll,"TMPluginGetInstance"));assert(entry);
+        TestPoll(entry());
+        assert(FreeLibrary(dll));
+        for(int i=0;i<200 && GetModuleHandleW(L"CodexQuota.dll");++i)Sleep(25);
+        assert(!GetModuleHandleW(L"CodexQuota.dll"));
+
+        auto curExe=profile.directory/L".codex/packages/standalone/current/bin/codex.exe";
+        std::filesystem::create_directories(curExe.parent_path());
+        std::filesystem::copy_file(std::filesystem::absolute(argv[0]),curExe);
+        std::filesystem::remove(newRel);
+        dll=LoadLibraryW(argv[1]);assert(dll);
+        entry=reinterpret_cast<ITMPlugin*(*)()>(GetProcAddress(dll,"TMPluginGetInstance"));assert(entry);
+        TestPoll(entry());
+        assert(FreeLibrary(dll));
+        for(int i=0;i<200 && GetModuleHandleW(L"CodexQuota.dll");++i)Sleep(25);
+        assert(!GetModuleHandleW(L"CodexQuota.dll"));
+        std::cout<<"PASS: standalone .codex/packages/standalone releases and current auto-discovery\n";
     }
     return 0;
 }
