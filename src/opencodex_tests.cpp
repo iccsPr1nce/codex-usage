@@ -243,6 +243,36 @@ void TestHttp(const fs::path& directory) {
     TestPending(true);
     TestPending(false);
 }
+void TestPoolAverage() {
+    CHECK(IsPoolMode(PoolAccountId) && !IsPoolMode(L"") && !IsPoolMode(L"__main__"));
+    std::vector<AccountQuota> accounts;
+    AccountQuota freeAcc{L"__main__", L"free", L"free", {}, true, true, false};
+    freeAcc.quota.windows[1] = {true, 96.0, 2000};
+    AccountQuota teamAcc{L"team-1", L"team", L"team", {}, false, true, false};
+    teamAcc.quota.windows[0] = {true, 99.0, 1500};
+    teamAcc.quota.windows[1] = {true, 13.0, 3000};
+    AccountQuota plusAcc{L"plus-1", L"plus", L"plus", {}, false, true, false};
+    plusAcc.quota.windows[0] = {true, 45.0, 1200};
+    plusAcc.quota.windows[1] = {true, 91.0, 2500};
+    AccountQuota expiredAcc{L"reauth-1", L"bad", L"plus", {}, false, true, true};
+    expiredAcc.quota.windows[0] = {true, 0.0, 1100};
+    expiredAcc.quota.windows[1] = {true, 0.0, 1100};
+    accounts = {freeAcc, teamAcc, plusAcc, expiredAcc};
+
+    // Real weekly accounts average (13 + 91) / 2 = 52, ignoring free monthly and needsReauth.
+    auto summary = SummarizePool(accounts, 1000);
+    CHECK(summary.shortCount == 2 && summary.weeklyCount == 2 && !summary.secondaryIsMonthly);
+    CHECK(summary.quota.windows[0].available && summary.quota.windows[0].remaining == 72.0 && summary.quota.windows[0].reset == 1200);
+    CHECK(summary.quota.windows[1].available && summary.quota.windows[1].remaining == 52.0 && summary.quota.windows[1].reset == 2500);
+
+    // Monthly-only pool falls back to monthly average.
+    auto monthlyOnly = SummarizePool({freeAcc}, 1000);
+    CHECK(monthlyOnly.shortCount == 0 && monthlyOnly.weeklyCount == 1 && monthlyOnly.secondaryIsMonthly);
+    CHECK(!monthlyOnly.quota.windows[0].available && monthlyOnly.quota.windows[1].remaining == 96.0);
+
+    auto empty = SummarizePool({}, 1000);
+    CHECK(empty.shortCount == 0 && empty.weeklyCount == 0);
+}
 } // namespace
 
 int main() {
@@ -252,6 +282,7 @@ int main() {
         TempDirectory directory;
         TestUrls();
         TestAccounts();
+        TestPoolAverage();
         TestSettings(directory.path);
         TestHttp(directory.path);
     } catch (const std::exception& error) {

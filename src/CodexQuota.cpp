@@ -69,21 +69,24 @@ static void PopulateOcxAccountCombo(HWND dialog,const Options& o){
     HWND combo=GetDlgItem(dialog,116);
     SendMessageW(combo,CB_RESETCONTENT,0,0);
     SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"自动选择（优先付费/5h周额度）"));
-    int selected=0;
+    SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"账号池平均（所有可用账号）"));
+    int selected=ocx::IsPoolMode(o.ocxAccount)?1:0;
     for(size_t i=0;i<o.ocxAccounts.size();++i){
         SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(o.ocxAccounts[i].label.c_str()));
-        if(!o.ocxAccount.empty() && o.ocxAccounts[i].id==o.ocxAccount)selected=static_cast<int>(i+1);
+        if(!o.ocxAccount.empty() && !ocx::IsPoolMode(o.ocxAccount) && o.ocxAccounts[i].id==o.ocxAccount)
+            selected=static_cast<int>(i+2);
     }
-    if(selected==0 && !o.ocxAccount.empty()){
+    if(selected==0 && !o.ocxAccount.empty() && !ocx::IsPoolMode(o.ocxAccount)){
         SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(o.ocxAccount.c_str()));
-        selected=static_cast<int>(o.ocxAccounts.size()+1);
+        selected=static_cast<int>(o.ocxAccounts.size()+2);
     }
     SendMessageW(combo,CB_SETCURSEL,selected,0);
 }
 static std::wstring SelectedOcxAccountId(HWND dialog,const Options& o){
     const LRESULT sel=SendDlgItemMessageW(dialog,116,CB_GETCURSEL,0,0);
     if(sel<=0)return {};
-    const size_t idx=static_cast<size_t>(sel-1);
+    if(sel==1)return ocx::PoolAccountId;
+    const size_t idx=static_cast<size_t>(sel-2);
     if(idx<o.ocxAccounts.size())return o.ocxAccounts[idx].id;
     return o.ocxAccount;
 }
@@ -603,10 +606,15 @@ class Plugin:public ITMPlugin {
                         if(ocxRes.state==QueryState::Ready){
                             std::lock_guard<std::mutex> g(lock);
                             if(!Cancelled(cancel))ocxAccounts=ocxRes.accounts;
-                            if(auto* selected=ocx::SelectAccount(ocxRes.accounts,selectedId))
+                            if(ocx::IsPoolMode(selectedId)){
+                                auto pool=ocx::SummarizePool(ocxRes.accounts,_time64(nullptr));
+                                if(pool.shortCount>0 || pool.weeklyCount>0)result={pool.quota,QueryState::Ready};
+                                else result={{},QueryState::Unavailable,L"N/A"};
+                            }else if(auto* selected=ocx::SelectAccount(ocxRes.accounts,selectedId)){
                                 result={selected->quota,QueryState::Ready};
-                            else
+                            }else{
                                 result={{},QueryState::Unavailable,L"N/A"};
+                            }
                         }else{
                             result={{},ocxRes.state,statusCode};
                         }
@@ -686,16 +694,35 @@ public:
             }
         };
         if(useOpenCodex && Fresh(codexPoll) && !ocxAccounts.empty()){
-            const auto* active=ocx::SelectAccount(ocxAccounts,ocxAccount);
+            const bool poolMode=ocx::IsPoolMode(ocxAccount);
+            if(poolMode){
+                const auto pool=ocx::SummarizePool(ocxAccounts,now);
+                const int n=std::max(pool.shortCount,pool.weeklyCount);
+                const std::wstring poolPrefix=L"▶ codex [账号池平均 · "+std::to_wstring(n)+L"个账号] ";
+                if(pool.shortCount>0 || !pool.secondaryIsMonthly){
+                    append(codexPoll,pool.quota,poolPrefix.c_str());
+                }else if(pool.weeklyCount>0){
+                    const auto& m=pool.quota.windows[1];
+                    if(!text.empty())text+=L'\n';
+                    text+=poolPrefix+L"month: "+ValueLocked(codexPoll,m,1,false,now);
+                    if(m.available && m.reset>now)text+=L" (resets in "+Countdown(m.reset,now,true)+L")";
+                }
+            }
+            const auto* active=poolMode?nullptr:ocx::SelectAccount(ocxAccounts,ocxAccount);
             for(const auto& acc:ocxAccounts){
                 const std::wstring prefix=(active && active->id==acc.id?L"▶ codex [":L"codex [")+acc.label+L"] ";
+                if(!text.empty())text+=L'\n';
                 if(acc.quota.windows[0].available || !acc.secondaryIsMonthly){
-                    append(codexPoll,acc.quota,prefix.c_str());
+                    const auto& w0=acc.quota.windows[0];
+                    const auto& w1=acc.quota.windows[1];
+                    text+=prefix+L"5h: "+ValueLocked(codexPoll,w0,0,false,now);
+                    if(w0.available && w0.reset>now)text+=L" ("+Countdown(w0.reset,now,false)+L")";
+                    text+=L" | week: "+ValueLocked(codexPoll,w1,1,false,now);
+                    if(w1.available && w1.reset>now)text+=L" ("+Countdown(w1.reset,now,true)+L")";
                 }else{
                     const auto& m=acc.quota.windows[1];
-                    if(!text.empty())text+=L'\n';
                     text+=prefix+L"month: "+ValueLocked(codexPoll,m,1,false,now);
-                    if(m.available && m.reset>now)text+=L" (resets in "+Countdown(m.reset,now,true)+L")";
+                    if(m.available && m.reset>now)text+=L" ("+Countdown(m.reset,now,true)+L")";
                 }
             }
         }else{
@@ -726,18 +753,16 @@ public:
         frame.normalText=hasColor?textColor:dark?RGB(240,240,240):RGB(20,20,20);
         return frame;
     }
-    UINT PopupMenuChoice(HWND parent,HMENU menu){
-        HWND host=parent;
-        HWND temp=nullptr;
-        if(!host || !IsWindow(host)){
-            temp=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,0,0,0,0,nullptr,nullptr,moduleHandle,nullptr);
-            host=temp;
-        }
+    UINT PopupMenuChoice(HWND,HMENU menu){
+        // Always use a private hidden window so TrackPopupMenu never sends WM_INITMENU
+        // into TrafficMonitor's MFC CTaskBarDlg (which can throw CInvalidArgException).
+        HWND temp=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,0,0,0,0,nullptr,nullptr,moduleHandle,nullptr);
+        if(!temp)return 0;
         POINT pt{};GetCursorPos(&pt);
-        if(host)SetForegroundWindow(host);
-        const UINT chosen=host?static_cast<UINT>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,host,nullptr)):0;
-        if(host)PostMessageW(host,WM_NULL,0,0);
-        if(temp)DestroyWindow(temp);
+        SetForegroundWindow(temp);
+        const UINT chosen=static_cast<UINT>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,temp,nullptr));
+        PostMessageW(temp,WM_NULL,0,0);
+        DestroyWindow(temp);
         return chosen;
     }
     void SwitchOcxAccount(const std::wstring& accountId){
@@ -747,7 +772,10 @@ public:
             std::lock_guard<std::mutex> g(lock);
             ocxAccount=accountId;
             if(useOpenCodex){
-                if(auto* selected=ocx::SelectAccount(ocxAccounts,ocxAccount)){
+                if(ocx::IsPoolMode(ocxAccount)){
+                    auto pool=ocx::SummarizePool(ocxAccounts,_time64(nullptr));
+                    if(pool.shortCount>0 || pool.weeklyCount>0)codexPoll.result={pool.quota,QueryState::Ready};
+                }else if(auto* selected=ocx::SelectAccount(ocxAccounts,ocxAccount)){
                     codexPoll.result={selected->quota,QueryState::Ready};
                 }
                 codexPoll.next=0;
@@ -774,19 +802,22 @@ public:
             return;
         }
         AppendMenuW(menu,MF_STRING|(current.empty()?MF_CHECKED:MF_UNCHECKED),1,L"自动选择（优先付费/5h周额度）");
+        AppendMenuW(menu,MF_STRING|(ocx::IsPoolMode(current)?MF_CHECKED:MF_UNCHECKED),2,L"账号池平均（所有可用账号）");
         if(!accounts.empty()){
             AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
             for(size_t i=0;i<accounts.size();++i){
-                const UINT flags=MF_STRING|(accounts[i].id==current?MF_CHECKED:MF_UNCHECKED);
-                AppendMenuW(menu,flags,static_cast<UINT_PTR>(i+2),accounts[i].label.c_str());
+                const UINT flags=MF_STRING|(!ocx::IsPoolMode(current) && accounts[i].id==current?MF_CHECKED:MF_UNCHECKED);
+                AppendMenuW(menu,flags,static_cast<UINT_PTR>(i+3),accounts[i].label.c_str());
             }
         }
         const UINT chosen=PopupMenuChoice(parent,menu);
         DestroyMenu(menu);
         if(chosen==1){
             SwitchOcxAccount(L"");
-        }else if(chosen>=2 && static_cast<size_t>(chosen-2)<accounts.size()){
-            SwitchOcxAccount(accounts[static_cast<size_t>(chosen-2)].id);
+        }else if(chosen==2){
+            SwitchOcxAccount(ocx::PoolAccountId);
+        }else if(chosen>=3 && static_cast<size_t>(chosen-3)<accounts.size()){
+            SwitchOcxAccount(accounts[static_cast<size_t>(chosen-3)].id);
         }
     }
     void SwitchAgyProfile(const std::wstring& profileId,const std::wstring& profileName){

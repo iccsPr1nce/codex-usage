@@ -239,6 +239,69 @@ inline PollResult ParseAccountsJson(const std::string& body) {
     return result;
 }
 
+inline constexpr wchar_t PoolAccountId[] = L"__pool__";
+inline bool IsPoolMode(const std::wstring& selectedId) { return selectedId == PoolAccountId; }
+
+struct PoolSummary {
+    Quota quota;
+    int shortCount = 0;
+    int weeklyCount = 0;
+    bool secondaryIsMonthly = false;
+};
+
+inline PoolSummary SummarizePool(const std::vector<AccountQuota>& accounts, long long now = 0) {
+    auto compute = [&](bool skipReauth) {
+        PoolSummary summary;
+        bool hasRealWeekly = false;
+        for (const auto& account : accounts) {
+            if (skipReauth && account.needsReauth) continue;
+            if (account.quota.windows[1].available && !account.secondaryIsMonthly) {
+                hasRealWeekly = true;
+                break;
+            }
+        }
+        double shortSum = 0, weeklySum = 0;
+        long long shortNextReset = 0, shortFallbackReset = 0;
+        long long weeklyNextReset = 0, weeklyFallbackReset = 0;
+        auto trackReset = [&](long long reset, long long& nextFuture, long long& fallback) {
+            if (reset <= 0) return;
+            if (now > 0 && reset > now) {
+                if (!nextFuture || reset < nextFuture) nextFuture = reset;
+            } else {
+                if (!fallback || reset < fallback) fallback = reset;
+            }
+        };
+        for (const auto& account : accounts) {
+            if (skipReauth && account.needsReauth) continue;
+            const auto& w0 = account.quota.windows[0];
+            if (w0.available) {
+                shortSum += w0.remaining;
+                ++summary.shortCount;
+                trackReset(w0.reset, shortNextReset, shortFallbackReset);
+            }
+            const auto& w1 = account.quota.windows[1];
+            if (w1.available && (!hasRealWeekly || !account.secondaryIsMonthly)) {
+                weeklySum += w1.remaining;
+                ++summary.weeklyCount;
+                trackReset(w1.reset, weeklyNextReset, weeklyFallbackReset);
+            }
+        }
+        if (summary.shortCount > 0) {
+            summary.quota.windows[0] = {true, std::clamp(shortSum / summary.shortCount, 0.0, 100.0),
+                shortNextReset ? shortNextReset : shortFallbackReset};
+        }
+        if (summary.weeklyCount > 0) {
+            summary.secondaryIsMonthly = !hasRealWeekly;
+            summary.quota.windows[1] = {true, std::clamp(weeklySum / summary.weeklyCount, 0.0, 100.0),
+                weeklyNextReset ? weeklyNextReset : weeklyFallbackReset};
+        }
+        return summary;
+    };
+    auto summary = compute(true);
+    if (!summary.shortCount && !summary.weeklyCount) summary = compute(false);
+    return summary;
+}
+
 inline const AccountQuota* SelectAccount(const std::vector<AccountQuota>& accounts, const std::wstring& selectedId) {
     const AccountQuota* preferred = nullptr;
     const AccountQuota* monthly = nullptr;

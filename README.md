@@ -51,7 +51,7 @@
 
 - **显示内容**：切换显示「剩余量」或「使用量」（对 Codex 和 agy 同时生效）。
 - **查询间隔**：Codex 与 agy 独立设置，支持 `5 秒 – 30 分钟`（默认 Codex 60 秒、agy 300 秒）。
-- **Codex 来源**：支持「原生 `codex.exe` CLI」或「OpenCodex 本地 API（默认 `http://127.0.0.1:10100`）」。选择 OpenCodex 时自动读取 `~/.opencodex/admin-api-token`，无需启动 `codex.exe`，并支持在设置或右键菜单「切换 Codex 账号...」中切换账号、悬浮窗展示全池多账号额度。
+- **Codex 来源**：支持「原生 `codex.exe` CLI」或「OpenCodex 本地 API（默认 `http://127.0.0.1:10100`）」。选择 OpenCodex 时自动读取 `~/.opencodex/admin-api-token`，无需启动 `codex.exe`，并支持在设置或右键菜单「切换 Codex 账号...」中选择单号或**「账号池平均（所有可用账号）」**（自动汇总池中可用账号的平均 5h / 周额度与最快刷新时间，悬浮窗同步列出全池明细）。
 - **Codex 路径**：原生 CLI 模式下留空自动检测，也可手动指定 `codex.exe` 完整路径。
 - **启用 agy CLI 额度查询**：默认关闭；勾选后重启 TrafficMonitor 即可在显示项中看到 agy 分组。可额外勾选 **±10% 随机波动** 以避免固定周期轮询。
 - **agy 多账号切换**：支持保留默认的 `agy` CLI 账号，也可在设置里输入名称点击「添加并登录」创建独立账号。登录会通过官方 `agy.exe` 在你的**正常默认浏览器**中打开授权页，登录态保存在仅当前用户可读写的隔离目录（`%LOCALAPPDATA%\TrafficMonitor\AgyProfiles`），不会覆盖默认 `agy` 登录。后续可随时在右键菜单「切换 agy 账号...」里一键切换。
