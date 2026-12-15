@@ -287,7 +287,7 @@ int wmain(int argc,wchar_t** argv){
     int registeredCount=p->GetItem(6)?ItemCount:ItemsPerView;
     if(argc==2)assert(registeredCount==ItemsPerView);
     CheckRegisteredItems(p,registeredCount);
-    assert(std::wstring(p->GetInfo(ITMPlugin::TMI_VERSION))==L"1.8.0");
+    assert(std::wstring(p->GetInfo(ITMPlugin::TMI_VERSION))==L"1.9.0");
     assert(p->GetCommandCount()==4);
     assert(std::wstring(p->GetCommandName(0))==L"立即刷新额度");
     assert(std::wstring(p->GetCommandName(1))==L"打开诊断日志");
