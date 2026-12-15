@@ -2,6 +2,10 @@
 
 一个面向 Windows 的 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 原生插件，用于在任务栏实时监控 **Codex** 和 **Antigravity (agy)** 的 5 小时 / 周额度及重置倒计时。
 
+![任务栏显示效果](assets/preview.png)
+
+> 红框内为本插件在任务栏中的两行块效果：左侧两组为 Codex（5h / week），右侧两组为 Antigravity（蓝色窗口标签区分）。
+
 ## 功能特点
 
 - **双平台监控**：同时支持 OpenAI Codex 与 Google Antigravity（Gemini、Claude/GPT 两组额度），支持保存多个 agy 账号并手动一键切换。
