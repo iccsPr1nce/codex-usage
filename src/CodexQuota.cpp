@@ -695,10 +695,26 @@ public:
         };
         if(useOpenCodex && Fresh(codexPoll) && !ocxAccounts.empty()){
             const bool poolMode=ocx::IsPoolMode(ocxAccount);
+            auto shortLabel=[](const std::wstring& raw){
+                auto s=raw;
+                if(auto at=s.find(L'@');at!=std::wstring::npos && at>0)s=s.substr(0,at);
+                if(s.size()>14)s=s.substr(0,13)+L"…";
+                return s;
+            };
+            auto formatCompact=[&](const ocx::AccountQuota& acc,bool mark){
+                std::wstring line=(mark?L"▶ ":L"  ")+shortLabel(acc.label)+L": ";
+                if(acc.quota.windows[0].available || !acc.secondaryIsMonthly){
+                    line+=L"5h "+ValueLocked(codexPoll,acc.quota.windows[0],0,false,now)
+                        +L" | week "+ValueLocked(codexPoll,acc.quota.windows[1],1,false,now);
+                }else{
+                    line+=L"month "+ValueLocked(codexPoll,acc.quota.windows[1],1,false,now);
+                }
+                return line;
+            };
             if(poolMode){
                 const auto pool=ocx::SummarizePool(ocxAccounts,now);
                 const int n=std::max(pool.shortCount,pool.weeklyCount);
-                const std::wstring poolPrefix=L"▶ codex [账号池平均 · "+std::to_wstring(n)+L"个账号] ";
+                const std::wstring poolPrefix=L"▶ codex [池平均·"+std::to_wstring(n)+L"号] ";
                 if(pool.shortCount>0 || !pool.secondaryIsMonthly){
                     append(codexPoll,pool.quota,poolPrefix.c_str());
                 }else if(pool.weeklyCount>0){
@@ -709,21 +725,33 @@ public:
                 }
             }
             const auto* active=poolMode?nullptr:ocx::SelectAccount(ocxAccounts,ocxAccount);
-            for(const auto& acc:ocxAccounts){
-                const std::wstring prefix=(active && active->id==acc.id?L"▶ codex [":L"codex [")+acc.label+L"] ";
-                if(!text.empty())text+=L'\n';
-                if(acc.quota.windows[0].available || !acc.secondaryIsMonthly){
-                    const auto& w0=acc.quota.windows[0];
-                    const auto& w1=acc.quota.windows[1];
-                    text+=prefix+L"5h: "+ValueLocked(codexPoll,w0,0,false,now);
-                    if(w0.available && w0.reset>now)text+=L" ("+Countdown(w0.reset,now,false)+L")";
-                    text+=L" | week: "+ValueLocked(codexPoll,w1,1,false,now);
-                    if(w1.available && w1.reset>now)text+=L" ("+Countdown(w1.reset,now,true)+L")";
+            if(active){
+                const std::wstring activePrefix=L"▶ codex ["+shortLabel(active->label)+L"] ";
+                if(active->quota.windows[0].available || !active->secondaryIsMonthly){
+                    append(codexPoll,active->quota,activePrefix.c_str());
                 }else{
-                    const auto& m=acc.quota.windows[1];
-                    text+=prefix+L"month: "+ValueLocked(codexPoll,m,1,false,now);
-                    if(m.available && m.reset>now)text+=L" ("+Countdown(m.reset,now,true)+L")";
+                    const auto& m=active->quota.windows[1];
+                    if(!text.empty())text+=L'\n';
+                    text+=activePrefix+L"month: "+ValueLocked(codexPoll,m,1,false,now);
+                    if(m.available && m.reset>now)text+=L" (resets in "+Countdown(m.reset,now,true)+L")";
                 }
+            }
+            // Keep tooltip compact so TrafficMonitor's MFC CToolTipCtrl never hits its text-length limit.
+            constexpr size_t maxCodexChars=300;
+            size_t shown=0;
+            for(size_t i=0;i<ocxAccounts.size();++i){
+                const auto& acc=ocxAccounts[i];
+                if(active && active->id==acc.id){++shown;continue;}
+                const auto line=formatCompact(acc,false);
+                const size_t remaining=ocxAccounts.size()-shown-1;
+                const size_t reserve=remaining>0?20:0;
+                if(!text.empty() && text.size()+1+line.size()+reserve>maxCodexChars){
+                    text+=L"\n  … 及另外 "+std::to_wstring(ocxAccounts.size()-shown)+L" 个账号";
+                    break;
+                }
+                if(!text.empty())text+=L'\n';
+                text+=line;
+                ++shown;
             }
         }else{
             append(codexPoll,codexPoll.result.quota,L"codex ");
@@ -735,6 +763,11 @@ public:
             }
             append(agyPoll,agyPoll.result.agy.gemini,L"agy Gemini ");
             append(agyPoll,agyPoll.result.agy.claudeGpt,L"agy Claude/GPT ");
+        }
+        constexpr size_t maxTotalChars=500;
+        if(text.size()>maxTotalChars){
+            auto cut=text.rfind(L'\n',maxTotalChars-2);
+            text=(cut!=std::wstring::npos?text.substr(0,cut):text.substr(0,maxTotalChars-2))+L"\n…";
         }
         return text.c_str();
     }
